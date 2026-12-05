@@ -5,6 +5,8 @@ Usage: python3 recomp/arm/port_apk.py <game.apk|.xapk|.apkm> [--name NAME] [--wo
 
 - Unpacks the package; finds the base APK and the native library. --abi auto (default) takes armeabi-v7a when the
   package has it and arm64-v8a otherwise; arm64 libraries go through recomp/arm64 (build_a64.py, its Makefile).
+- arm64: shared libraries the game library needs (DT_NEEDED) that the package ships itself, such as
+  libc++_shared.so, are recompiled into the same image and linked to it at build time.
 - Lifted libraries are cached by content hash under build/lib-<hash>: games that ship the same engine
   library (e.g. several Buildbox games) reuse one lifted + compiled build and only differ in their data.
 - Engine profiles are applied automatically. Buildbox: SpiderMonkey JIT entry checks are stubbed (scripts run
@@ -77,7 +79,8 @@ def run(cmd, **kw):
 
 
 def unpack(pkg, work, abi="auto"):
-    """Return (base_apk_path, assets_dir, lib_path, abi, dex_paths) after unpacking into work/."""
+    """Return (base_apk_path, assets_dir, lib_path, abi, dex_paths, dep_paths) after unpacking into work/.
+    dep_paths: for arm64, the packaged shared libraries lib_path needs (DT_NEEDED, transitively)."""
     os.makedirs(work, exist_ok=True)
     apks = []
     with zipfile.ZipFile(pkg) as z:
@@ -114,15 +117,43 @@ def unpack(pkg, work, abi="auto"):
         have = ", ".join(found) or "none"
         sys.exit(f"no {abi or 'ARM'} native library in the package (native libraries found for: {have})")
     apk, entry = found[abi]
-    lib = os.path.join(work, "lib", abi, os.path.basename(entry.filename))
-    os.makedirs(os.path.dirname(lib), exist_ok=True)
-    with zipfile.ZipFile(apk) as z, z.open(entry) as src, open(lib, "wb") as dst:
-        shutil.copyfileobj(src, dst)
+    packaged = {}                                            # file name -> (apk, entry) for this ABI
+    for a in apks:
+        with zipfile.ZipFile(a) as z:
+            for i in z.infolist():
+                if i.filename.startswith(f"lib/{abi}/") and i.filename.endswith(".so"):
+                    packaged.setdefault(os.path.basename(i.filename), (a, i))
+
+    def extract(a, info):
+        out = os.path.join(work, "lib", abi, os.path.basename(info.filename))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with zipfile.ZipFile(a) as z, z.open(info) as src, open(out, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        return out
+
+    lib = extract(apk, entry)
+    deps = []
+    if abi == "arm64-v8a":
+        todo, seen = [lib], {os.path.basename(lib)}
+        while todo:
+            for n in needed(todo.pop()):
+                if n in packaged and n not in seen:
+                    seen.add(n)
+                    deps.append(extract(*packaged[n]))
+                    todo.append(deps[-1])
     base_dir = os.path.join(work, "base")
     with zipfile.ZipFile(base) as z:
         z.extractall(base_dir)
     dex = sorted(os.path.join(base_dir, n) for n in os.listdir(base_dir) if n.startswith("classes") and n.endswith(".dex"))
-    return base, os.path.join(base_dir, "assets"), lib, abi, dex
+    return base, os.path.join(base_dir, "assets"), lib, abi, dex, deps
+
+
+def needed(so):
+    """DT_NEEDED names of an ELF shared library."""
+    from elftools.elf.elffile import ELFFile
+    with open(so, "rb") as f:
+        d = ELFFile(f).get_section_by_name(".dynamic")
+        return [t.needed for t in d.iter_tags() if t.entry.d_tag == "DT_NEEDED"] if d else []
 
 
 def buildbox_cfg(dex, out):
@@ -159,14 +190,19 @@ def main():
     name = a.name or os.path.splitext(os.path.basename(a.package))[0]
     games = os.path.join(ROOT, "build", "games", name)
     work = a.work or os.path.join(games, "unpacked")
-    base_apk, assets, lib, abi, dex = unpack(a.package, work, a.abi)
+    base_apk, assets, lib, abi, dex, deps = unpack(a.package, work, a.abi)
     arm64 = abi == "arm64-v8a"
     recomp = os.path.join(ROOT, "recomp", "arm64" if arm64 else "arm")
-    digest = hashlib.sha256(open(lib, "rb").read()).hexdigest()[:12]
+    h = hashlib.sha256(open(lib, "rb").read())
+    for d in deps:
+        h.update(open(d, "rb").read())
+    digest = h.hexdigest()[:12]
     libname = os.path.splitext(os.path.basename(lib))[0]
     cache = os.path.join(ROOT, "build", f"lib-{digest}")
     buildbox = libname == "libBBRuntime"
     print(f"game {name}: {abi} library {os.path.basename(lib)} ({digest}){' [Buildbox]' if buildbox else ''}")
+    if deps:
+        print("  with packaged libraries:", ", ".join(os.path.basename(d) for d in deps))
 
     cfg = os.path.join(games, "andwasm.cfg")
     os.makedirs(games, exist_ok=True)
@@ -184,6 +220,8 @@ def main():
     if not os.path.exists(os.path.join(cache, "table.c")):
         builder = os.path.join(recomp, "build_a64.py" if arm64 else "build_arm.py")
         args = [sys.executable, builder, lib, cache, "--name", libname]
+        for d in deps:
+            args += ["--lib", d]
         if buildbox:
             for s in BUILDBOX_STUBS: args += ["--stub", s]
             for w in BUILDBOX_WRAPS: args += ["--wrap", w]

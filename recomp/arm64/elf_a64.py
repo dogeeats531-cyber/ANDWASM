@@ -267,3 +267,77 @@ def load(path) -> Image:
                 out.append(v)
         img.init_array = out
     return img
+
+
+# ------------------------------------------------------------------ several libraries in one image
+def _shift(img, d):
+    """Move a loaded library up by d bytes (it is position-independent: only its metadata changes).
+    Implicit (RELR) addends are read from the original bytes and made explicit so they move with it."""
+    def mv(a):
+        return a + d if a else 0
+    relocs = []
+    for typ, off, name, val, add in img.relocs:
+        if typ in (R_AARCH64_RELATIVE, R_AARCH64_IRELATIVE):
+            add = (img.u64(off) if add is None else add) + d
+        elif name is None or val:
+            val = mv(val)
+        relocs.append((typ, off + d, name, val, add))
+    img.relocs = relocs
+    img.segments = [(va + d, data, msz) for va, data, msz in img.segments]
+    img.exports = {k: v + d for k, v in img.exports.items()}
+    img.funcs = {s + d: (mv(e), t) for s, (e, t) in img.funcs.items()}
+    img.maps = [(a + d, k) for a, k in img.maps]
+    img._map_addrs = [a for a, _ in img.maps]
+    img.init_array = [v + d for v in img.init_array]
+    img.text = (img.text[0] + d, img.text[1] + d)
+    img.exec_ranges = [(lo + d, hi + d) for lo, hi in img.exec_ranges]
+    img.plt = {a + d: (name, mv(val), got + d) for a, (name, val, got) in img.plt.items()}
+    img.plt_range = (mv(img.plt_range[0]), mv(img.plt_range[1]))
+    return img
+
+
+def load_all(paths) -> Image:
+    """Load the game library plus the shared libraries it needs (e.g. libc++_shared.so) as one image:
+    each extra library is placed 64 KB-aligned after the previous one, and imports one library has that
+    another exports are bound at build time, as the Android linker would at load time. The first path is
+    the main library: its exports win, its ELF is kept (stubs/wraps), and the extra libraries' init_array
+    entries run before its own (dependencies first)."""
+    if isinstance(paths, str):
+        paths = [paths]
+    imgs, bases, base = [], [], 0
+    for p in paths:
+        img = load(p)
+        if base:
+            _shift(img, base)
+        imgs.append(img); bases.append(base)
+        base = (base + img.size + 0xFFFF) & ~0xFFFF
+    if len(imgs) == 1:
+        return imgs[0]
+    m = Image(path=paths[0], elf=imgs[0].elf, size=base)
+    assert m.size < (1 << 31), "combined image larger than 2 GB cannot live in wasm32 memory"
+    for img in imgs:
+        for k, v in img.exports.items():
+            m.exports.setdefault(k, v)
+    for img in imgs:
+        m.segments += img.segments
+        m.funcs.update(img.funcs)
+        m.maps += img.maps
+        m.exec_ranges += img.exec_ranges
+        for typ, off, name, val, add in img.relocs:
+            if name is not None and not val and name in m.exports:
+                val = m.exports[name]
+            m.relocs.append((typ, off, name, val, add))
+        for a, (name, val, got) in img.plt.items():
+            m.plt[a] = (name, val or m.exports.get(name, 0), got)
+    m.init_array = [v for img in imgs[1:] for v in img.init_array] + imgs[0].init_array
+    m.imports = sorted({n for img in imgs for n in img.imports if n not in m.exports})
+    # mapping symbols are looked up as "nearest one below": start each extra library as code, so a trailing
+    # $d of the previous library does not turn it into data
+    have = {a for a, _ in m.maps}
+    m.maps += [(b, "x") for b in bases[1:] if b not in have]
+    m.maps.sort()
+    m._map_addrs = [a for a, _ in m.maps]
+    m.exec_ranges.sort()
+    m.text = (min(i.text[0] for i in imgs), max(i.text[1] for i in imgs))
+    m.plt_range = imgs[0].plt_range
+    return m

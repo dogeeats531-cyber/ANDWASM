@@ -193,3 +193,29 @@ EXPORT int r_jni(void *env) {
   void *env2 = 0; CHECK(FN(vm, 6, int (*)(void *, void **, int))(vm, &env2, 0x10006) == 0 && env2 == env);   // GetEnv
   return 0;
 }
+
+// ---- several libraries in one image (rtdep.c, lifted with build_a64.py --lib)
+struct dep_ops { int (*add)(int, int); int (*mul)(int, int); };
+extern int dep_counter;
+extern const char *dep_name;
+extern const struct dep_ops dep_ops;
+int dep_add(int a, int b);
+int dep_apply(int (*fn)(int), int x);
+int (*dep_get_add(void))(int, int);
+int dep_read(void);
+
+static int counter_at_init;
+__attribute__((constructor)) static void libs_init(void) { counter_at_init = dep_counter; }
+static int twice(int x) { return 2 * x; }
+
+int r_libs(void) {
+  CHECK(counter_at_init == 105);                    // the dependency's constructor ran first
+  CHECK(dep_add(2, 3) == 5);                         // call through the PLT, bound at build time
+  CHECK(dep_apply(twice, 21) == 42);                 // callback from the dependency into this library
+  CHECK(dep_get_add() == dep_add);                   // one address for a function, seen from both libraries
+  CHECK(streq(dep_name, "rtdep"));                   // RELR pointer inside the moved library
+  CHECK(dep_ops.add(40, 2) == 42 && dep_ops.mul(6, 7) == 42);   // relocated code pointers, indirect calls
+  dep_counter += 1;                                  // data import: both libraries see one variable
+  CHECK(dep_read() == 106);
+  return 0;
+}

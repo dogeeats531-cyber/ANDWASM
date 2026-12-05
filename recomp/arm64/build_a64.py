@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Recompile an arm64-v8a Android .so into C for Emscripten (AArch64 counterpart of recomp/arm/build_arm.py).
 
-Usage: python3 -I recomp/arm64/build_a64.py <lib.so> <out_dir> [--name libg] [--stub SYM=VAL] [--wrap SYM]
+Usage: python3 -I recomp/arm64/build_a64.py <lib.so> <out_dir> [--name libg] [--lib dep.so ...] [--stub SYM=VAL] [--wrap SYM]
+--lib adds a shared library the game library links against (e.g. libc++_shared.so) to the same image;
+imports between them are bound at build time (elf_a64.load_all).
 Writes: <out>/gen/*.c (lifted functions), funcs.h, table.c (dispatch, relocations, imports),
         <name>.img (flat memory image), report.txt (unsupported instruction census).
 """
@@ -64,6 +66,11 @@ class Program:
         if srt and not self.starts[srt[-1]]:
             self.starts[srt[-1]] = next((h for l, h in self.image.exec_ranges if l <= srt[-1] < h), hi)
         for a in srt:
+            # a function never runs past the executable section it starts in (with several libraries in one
+            # image, the next start can be in the next library, past this one's data)
+            sec_end = next((h for l, h in self.image.exec_ranges if l <= a < h), None)
+            if sec_end and self.starts[a] > sec_end:
+                self.starts[a] = sec_end
             if self.starts[a] - a > MAX_FUNC:
                 self.starts[a] = a + MAX_FUNC
         self.sorted = srt
@@ -123,7 +130,7 @@ _PROG = None
 
 def _init_worker(path, starts, split, missing_env):
     global _PROG
-    _PROG = Program(elf_a64.load(path))
+    _PROG = Program(elf_a64.load_all(path))
     _PROG.starts = starts
     _PROG.split = split
     _PROG.sorted = sorted(starts)
@@ -163,7 +170,7 @@ def lift_all(a, prog, write=True, only=None):
     funcs = prog.sorted if only is None else sorted(only)
     chunks = [funcs[i:i + CHUNK] for i in range(0, len(funcs), CHUNK)]
     census = collections.Counter(); examples = {}; missing = set()
-    with ProcessPoolExecutor(initializer=_init_worker, initargs=(a.so, prog.starts, prog.split, None)) as ex:
+    with ProcessPoolExecutor(initializer=_init_worker, initargs=([a.so] + a.lib, prog.starts, prog.split, None)) as ex:
         for n, (src, uns, miss) in enumerate(ex.map(lift_chunk, chunks)):
             if write:
                 write_if_changed(f"{a.out}/gen/f{n:03d}.c", '#include "rt.h"\n#include "funcs.h"\n\n' + src + "\n")
@@ -176,6 +183,7 @@ def lift_all(a, prog, write=True, only=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("so"); ap.add_argument("out"); ap.add_argument("--name", default="libg")
+    ap.add_argument("--lib", action="append", default=[], help="extra shared library to place in the same image")
     ap.add_argument("--stub", action="append", default=[], help="SYMBOL=VALUE: replace a function with `return VALUE`")
     ap.add_argument("--wrap", action="append", default=[], help="SYMBOL: call host hook_<addr>() instead (it can call F_<addr>_orig)")
     a = ap.parse_args()
@@ -183,7 +191,9 @@ def main():
         os.environ["ANDWASM_WRAPS"] = ";".join(a.wrap)
     if a.stub:
         os.environ["ANDWASM_STUBS"] = ";".join(a.stub)
-    img = elf_a64.load(a.so)
+    img = elf_a64.load_all([a.so] + a.lib)
+    if a.lib:
+        print(f"libraries: {', '.join(os.path.basename(x) for x in [a.so] + a.lib)}; combined image 0x{img.size:X} bytes")
     prog = Program(img)
     ptrs, inside = prog.add_pointer_functions()
     print(f"symbol/eh_frame functions: {len(img.funcs)}; pointer-discovered: {ptrs} ({inside} inside existing functions)")

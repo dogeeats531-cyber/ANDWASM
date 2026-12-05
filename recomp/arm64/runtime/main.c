@@ -166,6 +166,12 @@ int main(int argc, char **argv) {
   LOGI("[boot] nativeInit %dx%d\n", web_width, web_height);
   if ((fn = native("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeInit"))) rt_call(fn, 4, (uint64_t)env, (uint64_t)renderer, (uint64_t)web_width, (uint64_t)web_height);
   f_render = native("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeRender");
+  if (!f_render) {                 // not a cocos2d-x game: its Java entry points are not modelled here
+    LOGI("[boot] no Cocos2dxRenderer.nativeRender: this engine's Java side is not modelled; stopping. Its native entry points:\n");
+    for (uint32_t i = 0; i < EXPORT_COUNT; i++)
+      if (!strncmp(EXPORTS[i].name, "Java_", 5)) LOGI("[boot]   %s\n", EXPORTS[i].name);
+    return 0;
+  }
   LOGI("[boot] running\n");
 #if defined(__EMSCRIPTEN__) && !defined(NODE_BUILD)
   emscripten_set_main_loop(frame, 0, 0);

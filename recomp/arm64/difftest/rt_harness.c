@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
   g_x[31] = rt_new_guest_stack(4u << 20);
   rt_run_init_array();
   static const char *tests[] = { "r_printf", "r_valist", "r_scanf", "r_strto", "r_heap", "r_qsort", "r_time",
-                                 "r_files", "r_threads", "r_fortify", "r_jni" };
+                                 "r_files", "r_threads", "r_fortify", "r_jni", "r_libs" };
   int failed = 0;
   for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
     uint32_t fn = rt_export(tests[i]);

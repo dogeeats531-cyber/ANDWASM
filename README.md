@@ -56,7 +56,10 @@ What happens:
 1. The package is unpacked; the base APK and the native library are found automatically: armeabi-v7a when the
    package has it, otherwise arm64-v8a (`--abi arm64-v8a` picks the 64-bit library when both are present).
 2. The library is lifted to C (`recomp/arm/build_arm.py`, or `recomp/arm64/build_a64.py` for arm64) and compiled
-   to WebAssembly (`recomp/arm/Makefile` / `recomp/arm64/Makefile`).
+   to WebAssembly (`recomp/arm/Makefile` / `recomp/arm64/Makefile`). On arm64, shared libraries the game
+   library needs that the package ships itself (its `DT_NEEDED` entries, typically `libc++_shared.so`) are
+   lifted into the same image (`build_a64.py --lib`), and calls and data references between them are bound
+   at build time, as Android's linker does at load time.
    This is the slow part: about 2–3 minutes to lift and ~20 minutes to compile a 20 MB library.
 3. Builds are cached by the library's content hash (`build/lib-<hash>`). **Another game that ships the same
    engine library reuses the cached build and is ready in about a minute** — only its data is linked.
@@ -177,7 +180,8 @@ python3 recomp/arm64/difftest/run_rt.py
 
 runs self-checking tests through lifted code against the whole arm64 runtime: printf/scanf varargs (registers,
 stack and `va_list`), `long double`, files and `stat`, time, the heap, `qsort` callbacks, threads, fortify
-(`__*_chk`) functions and JNI.
+(`__*_chk`) functions, JNI, and two libraries in one image (`rtdep.c`: calls, callbacks, data imports,
+function pointer identity, relocated pointers and constructor order across libraries).
 
 ```bash
 python3 recomp/arm64/wasm_check.py <lift dir>
@@ -220,13 +224,17 @@ Most work is in the stand-in Android layer, not the translator:
   exclusive and LSE atomics, CRC32 and dot product. The guest keeps 64-bit registers but lives in wasm32
   memory (addresses are truncated to 32 bits; pointers stored in memory stay 8 bytes, as LP64 code expects).
   `runtime/` is the LP64 / AAPCS64 version of the stand-in Android (8-byte JNI table slots, 128-byte
-  `struct stat`, `va_list` as a struct, `long double` as binary128).
+  `struct stat`, `va_list` as a struct, `long double` as binary128). Several libraries share one image:
+  `elf_a64.load_all` places each one 64 KB-aligned after the previous and moves its metadata (it is
+  position-independent, so PC-relative code needs no change; RELR addends become explicit).
 
 ## Limits
 
 - arm64-v8a is new: the translator and runtime pass their tests, but no full arm64 game has been ported yet.
   On arm64, `long double` arithmetic runs at double precision, FPCR rounding modes are not modelled, and
-  FRECPE/FRSQRTE return exact results instead of the hardware estimates.
+  FRECPE/FRSQRTE return exact results instead of the hardware estimates. C++ exceptions are untested on arm64
+  and not expected to work: libunwind would resume at a landing pad in the middle of a lifted function, which the lifted code
+  cannot enter.
 - Java/Kotlin code is not run; the Java side is a stand-in that answers the calls native code makes.
 - Engines that generate machine code at run time (JITs) must run without it; Buildbox's is switched off
   automatically.
